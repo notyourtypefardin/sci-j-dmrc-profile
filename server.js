@@ -8,6 +8,10 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 
 const app = express();
+for(const method of ["get","post","patch","delete"]){
+  const register=app[method].bind(app);
+  app[method]=(...args)=>register(...args.map(handler=>typeof handler==="function"&&handler.constructor?.name==="AsyncFunction"?((req,res,next)=>Promise.resolve(handler(req,res,next)).catch(next)):handler));
+}
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT) || 3000;
@@ -16,13 +20,21 @@ const POSTGRES_URL = process.env.SUPABASE_DATABASE_URL || process.env.DATABASE_U
 const USE_POSTGRES = process.env.USE_POSTGRES === "true" && Boolean(POSTGRES_URL);
 const MIGRATE_SQLITE_TO_POSTGRES = process.env.MIGRATE_SQLITE_TO_POSTGRES === "true";
 let db, pool;
+let registrationQueue=Promise.resolve();
+async function withRegistrationLock(work){
+  const previous=registrationQueue;
+  let release;
+  registrationQueue=new Promise(resolve=>{release=resolve});
+  await previous;
+  try{return await work()}finally{release()}
+}
 
 function qmarks(sql){let i=0;return sql.replace(/\?/g,()=>"$"+(++i));}
 async function dbGet(sql,p=[]){return USE_POSTGRES?(await pool.query(qmarks(sql),p)).rows[0]||null:db.prepare(sql).get(...p)||null;}
 async function dbAll(sql,p=[]){return USE_POSTGRES?(await pool.query(qmarks(sql),p)).rows:db.prepare(sql).all(...p);}
 async function dbRun(sql,p=[]){return USE_POSTGRES?(await pool.query(qmarks(sql),p)).rowCount:db.prepare(sql).run(...p).changes;}
 function clean(v,max){return String(v??"").trim().slice(0,max);}
-function bool(v){return v===true||v==="true"||v===1||v==="1";}
+function bool(v){const value=v===true||v==="true"||v===1||v==="1";return USE_POSTGRES?value:Number(value);}
 function requireLogin(req,res,next){if(!req.session.userId)return res.status(401).json({error:"Login required."});next();}
 function requireAdmin(req,res,next){if(!req.session.adminId)return res.status(403).json({error:"Admin access required."});next();}
 
@@ -31,41 +43,50 @@ async function migrateSqliteToPostgres(){
   if(!fs.existsSync(sqlitePath)){console.warn("SQLite migration skipped: database file not found.");return;}
   const Database=require("better-sqlite3");
   const sdb=new Database(sqlitePath,{readonly:true});
+  const client=await pool.connect();
   try{
-    const existing=await pool.query("SELECT COUNT(*)::int AS count FROM users");
+    const existing=await client.query("SELECT COUNT(*)::int AS count FROM users");
     if(Number(existing.rows[0]?.count||0)>0){console.log("SQLite migration skipped: Postgres already contains users.");return;}
-    const tables=["users","profiles","posts","post_likes","comments","post_shares"];
+    const tables=["users","profiles","posts","post_likes","comments","post_shares","ai_memories","ai_messages","creator_intro"];
     const data={};
     for(const t of tables){try{data[t]=sdb.prepare("SELECT * FROM "+t).all()}catch{data[t]=[]}}
-    await pool.query("BEGIN");
+    await client.query("BEGIN");
     for(const r of data.users){
-      await pool.query("INSERT INTO users(id,username,password_hash,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",[r.id,r.username,r.password_hash,r.created_at||null]);
+      await client.query("INSERT INTO users(id,username,password_hash,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",[r.id,r.username,r.password_hash,r.created_at||null]);
     }
     for(const r of data.profiles){
-      await pool.query("INSERT INTO profiles(id,user_id,student_name,father_name,mother_name,address,contact,dob,roll_number,class_name,group_name,qualification,board,avatar_data,privacy_father,privacy_mother,privacy_contact,privacy_address,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.student_name,r.father_name,r.mother_name,r.address,r.contact,r.dob,r.roll_number,r.class_name,r.group_name,r.qualification,r.board,r.avatar_data,Boolean(r.privacy_father),Boolean(r.privacy_mother),Boolean(r.privacy_contact),Boolean(r.privacy_address),r.created_at||null,r.updated_at||r.created_at||null]);
+      await client.query("INSERT INTO profiles(id,user_id,student_name,father_name,mother_name,address,contact,dob,roll_number,class_name,group_name,qualification,board,avatar_data,privacy_father,privacy_mother,privacy_contact,privacy_address,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.student_name,r.father_name,r.mother_name,r.address,r.contact,r.dob,r.roll_number,r.class_name,r.group_name,r.qualification,r.board,r.avatar_data,Boolean(r.privacy_father),Boolean(r.privacy_mother),Boolean(r.privacy_contact),Boolean(r.privacy_address),r.created_at||null,r.updated_at||r.created_at||null]);
     }
     for(const r of data.posts){
-      await pool.query("INSERT INTO posts(id,user_id,body,media_data,media_type,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.body||"",r.media_data,r.media_type,r.created_at||null,r.updated_at||r.created_at||null]);
+      await client.query("INSERT INTO posts(id,user_id,body,media_data,media_type,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.body||"",r.media_data,r.media_type,r.created_at||null,r.updated_at||r.created_at||null]);
     }
     for(const r of data.post_likes){
-      await pool.query("INSERT INTO post_likes(post_id,user_id,created_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[r.post_id,r.user_id,r.created_at||null]);
+      await client.query("INSERT INTO post_likes(post_id,user_id,created_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[r.post_id,r.user_id,r.created_at||null]);
     }
     for(const r of data.comments){
-      await pool.query("INSERT INTO comments(id,post_id,user_id,body,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[r.id,r.post_id,r.user_id,r.body||"",r.created_at||null,r.updated_at||r.created_at||null]);
+      await client.query("INSERT INTO comments(id,post_id,user_id,body,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[r.id,r.post_id,r.user_id,r.body||"",r.created_at||null,r.updated_at||r.created_at||null]);
     }
     for(const r of data.post_shares){
-      await pool.query("INSERT INTO post_shares(id,post_id,user_id,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",[r.id,r.post_id,r.user_id,r.created_at||null]);
+      await client.query("INSERT INTO post_shares(id,post_id,user_id,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",[r.id,r.post_id,r.user_id,r.created_at||null]);
     }
-    for(const t of ["users","profiles","posts","comments","post_shares"]){
-      await pool.query("SELECT setval(pg_get_serial_sequence($1,'id'),COALESCE((SELECT MAX(id) FROM "+t+"),1),true)",[t]);
+    for(const r of data.ai_memories){
+      await client.query("INSERT INTO ai_memories(id,user_id,memory_key,content,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.memory_key,r.content,r.created_at||null,r.updated_at||r.created_at||null]);
     }
-    await pool.query("DELETE FROM sessions");
-    await pool.query("COMMIT");
+    for(const r of data.ai_messages){
+      await client.query("INSERT INTO ai_messages(id,user_id,role,content,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",[r.id,r.user_id,r.role,r.content,r.created_at||null]);
+    }
+    for(const r of data.creator_intro){
+      await client.query("INSERT INTO creator_intro(id,creator_text,creator_image_data,creator_crop,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",[r.id,r.creator_text,r.creator_image_data,r.creator_crop||'{"x":50,"y":50,"zoom":1}',r.updated_at||null]);
+    }
+    for(const t of ["users","profiles","posts","comments","post_shares","ai_memories","ai_messages"]){
+      await client.query("SELECT setval(pg_get_serial_sequence($1,'id'),COALESCE((SELECT MAX(id) FROM "+t+"),1),true)",[t]);
+    }
+    await client.query("COMMIT");
     console.log("SQLite migration complete:",Object.fromEntries(tables.map(t=>[t,data[t].length])));
   }catch(e){
-    try{await pool.query("ROLLBACK")}catch{}
+    try{await client.query("ROLLBACK")}catch{}
     throw e;
-  }finally{sdb.close()}
+  }finally{client.release();sdb.close()}
 }
 
 async function initDatabase(){
@@ -112,6 +133,9 @@ async function initDatabase(){
     CREATE TABLE IF NOT EXISTS post_likes(post_id INTEGER NOT NULL,user_id INTEGER NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(post_id,user_id));
     CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,user_id INTEGER NOT NULL,body TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS post_shares(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,user_id INTEGER NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS ai_memories(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,memory_key TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,UNIQUE(user_id,memory_key));
+    CREATE TABLE IF NOT EXISTS ai_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS creator_intro(id INTEGER PRIMARY KEY,creator_text TEXT NOT NULL,creator_image_data TEXT,creator_crop TEXT NOT NULL DEFAULT '{"x":50,"y":50,"zoom":1}',updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_posts_user ON posts(user_id);
     CREATE INDEX IF NOT EXISTS idx_post_likes_user ON post_likes(user_id);
@@ -211,19 +235,21 @@ async function requirePersonalAI(req,res,next){
 }
 
 async function start(){
+  const sessionSecret=String(process.env.SESSION_SECRET||"").trim();
+  if(process.env.NODE_ENV==="production"&&sessionSecret.length<32)throw new Error("SESSION_SECRET must be configured with at least 32 characters in production.");
   await initDatabase();await ensureAdmin();
-  try{await dbRun(`CREATE TABLE IF NOT EXISTS creator_intro(id INTEGER PRIMARY KEY,creator_text TEXT NOT NULL,creator_image_data TEXT,creator_crop TEXT NOT NULL DEFAULT '{"x":50,"y":50,"zoom":1}',updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`);await dbRun('INSERT INTO creator_intro(id,creator_text,creator_image_data) SELECT 1,?,? WHERE NOT EXISTS (SELECT 1 FROM creator_intro WHERE id=1)',['Hey, Im Fardin (you can also call me Siuuu), a Science student at DMRC (Section J).',null]);}catch(e){console.error('Creator intro init failed:',e)}
+  try{await dbRun('INSERT INTO creator_intro(id,creator_text,creator_image_data) SELECT 1,?,? WHERE NOT EXISTS (SELECT 1 FROM creator_intro WHERE id=1)',['Hey, Im Fardin (you can also call me Siuuu), a Science student at DMRC (Section J).',null]);}catch(e){console.error('Creator intro init failed:',e)}
   app.use(helmet({contentSecurityPolicy:false,crossOriginEmbedderPolicy:false,referrerPolicy:{policy:"strict-origin-when-cross-origin"}}));
   app.use(express.json({limit:"12mb"}));app.use(express.urlencoded({extended:true,limit:"1mb"}));
   const authLimiter=rateLimit({windowMs:15*60*1000,limit:12,standardHeaders:"draft-8",legacyHeaders:false,message:{error:"Too many login attempts. Please try again later."}});
   const writeLimiter=rateLimit({windowMs:60*1000,limit:45,standardHeaders:"draft-8",legacyHeaders:false,message:{error:"Too many actions. Please slow down."}});
   app.use("/api",rateLimit({windowMs:60*1000,limit:180,standardHeaders:"draft-8",legacyHeaders:false}));
-  app.use(session({store:new SessionStore(),secret:process.env.SESSION_SECRET||"unsafe-dev-secret",resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:"strict",secure:process.env.NODE_ENV==="production",maxAge:86400000}}));
-  app.get("/",(req,res,next)=>{try{const file=path.join(__dirname,"public","index.html");const html=fs.readFileSync(file,"utf8").replace("</body>",'<script src="/upgrade.js"></script></body>');res.set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");res.set("Pragma","no-cache");res.set("Expires","0");res.type("html").send(html)}catch(e){next(e)}});
+  app.use(session({store:new SessionStore(),secret:sessionSecret||"local-development-only-secret-change-me",resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:"strict",secure:process.env.NODE_ENV==="production",maxAge:86400000}}));
+  app.get("/",(req,res,next)=>{try{const file=path.join(__dirname,"public","index.html");const html=fs.readFileSync(file,"utf8");res.set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");res.set("Pragma","no-cache");res.set("Expires","0");res.type("html").send(html)}catch(e){next(e)}});
   app.get("/upgrade.js",(req,res,next)=>{try{res.set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");res.type("application/javascript").send(fs.readFileSync(path.join(__dirname,"public","upgrade.js"),"utf8"))}catch(e){next(e)}});app.use(express.static(path.join(__dirname,"public"),{etag:true,maxAge:"1h"}));
   app.get("/healthz",(req,res)=>res.json({ok:true,database:USE_POSTGRES?"postgres":"sqlite",features:["social","privacy","admin","profile-search","personal-ai"]}));
 
-  app.post("/api/register",authLimiter,async(req,res)=>{try{const pw=String(req.body.password||"");if(pw.length<8||pw.length>128)return res.status(400).json({error:"Password must be 8–128 characters."});let n=Number((await dbGet("SELECT COUNT(*) count FROM users"))?.count||0)+1,username;do{username="DMRC"+String(n++).padStart(5,"0")}while(await dbGet("SELECT id FROM users WHERE username=?",[username]));const u=USE_POSTGRES?await dbGet("INSERT INTO users(username,password_hash) VALUES(?,?) RETURNING id,username",[username,await bcrypt.hash(pw,12)]):(await dbRun("INSERT INTO users(username,password_hash) VALUES(?,?)",[username,await bcrypt.hash(pw,12)]),await dbGet("SELECT id,username FROM users WHERE username=?",[username]));req.session.regenerate(e=>{if(e)return res.status(500).json({error:"Could not start secure session."});req.session.userId=u.id;req.session.save(se=>se?res.status(500).json({error:"Could not save session."}):res.json({ok:true,username:u.username}))})}catch(e){console.error(e);res.status(500).json({error:"Could not create account."})}});
+  app.post("/api/register",authLimiter,async(req,res)=>{try{const pw=String(req.body.password||"");if(pw.length<8||pw.length>128)return res.status(400).json({error:"Password must be 8–128 characters."});const u=await withRegistrationLock(async()=>{let n=Number((await dbGet("SELECT COALESCE(MAX(id),0)+1 AS next_id FROM users"))?.next_id||1),username;for(let attempts=0;attempts<10000;attempts++){username="DMRC"+String(n++).padStart(5,"0");const exists=await dbGet("SELECT id FROM users WHERE username=?",[username]);if(exists)continue;try{const hash=await bcrypt.hash(pw,12);if(USE_POSTGRES)return await dbGet("INSERT INTO users(username,password_hash) VALUES(?,?) RETURNING id,username",[username,hash]);await dbRun("INSERT INTO users(username,password_hash) VALUES(?,?)",[username,hash]);return await dbGet("SELECT id,username FROM users WHERE username=?",[username]);}catch(e){if(e.code==="23505"||e.code==="SQLITE_CONSTRAINT_UNIQUE")continue;throw e}}throw new Error("Could not allocate a unique username.")});req.session.regenerate(e=>{if(e)return res.status(500).json({error:"Could not start secure session."});req.session.userId=u.id;req.session.save(se=>se?res.status(500).json({error:"Could not save session."}):res.json({ok:true,username:u.username}))})}catch(e){console.error(e);res.status(500).json({error:"Could not create account."})}});
   app.post("/api/login",authLimiter,async(req,res)=>{try{const username=clean(req.body.username,64).toUpperCase(),pw=String(req.body.password||""),u=await dbGet("SELECT * FROM users WHERE UPPER(username)=?",[username]);if(!u||pw.length>128||!(await bcrypt.compare(pw,u.password_hash)))return res.status(401).json({error:"Invalid username or password."});const isAdmin=isAdminUsername(username);req.session.regenerate(e=>{if(e)return res.status(500).json({error:"Could not start secure session."});req.session.userId=u.id;if(isAdmin)req.session.adminId=u.id;req.session.save(se=>se?res.status(500).json({error:"Could not save session."}):res.json({ok:true,username:u.username,admin:isAdmin}))})}catch(e){res.status(500).json({error:"Login failed."})}});
   app.post("/api/logout",(req,res)=>req.session.destroy(()=>res.json({ok:true})));
   app.get("/api/me",requireLogin,async(req,res)=>{const u=await dbGet("SELECT id,username,created_at FROM users WHERE id=?",[req.session.userId]);if(!u)return res.status(401).json({error:"Session expired."});const admin=isAdminUsername(u.username);if(admin&&req.session.adminId!==u.id)req.session.adminId=u.id;const p=await dbGet("SELECT * FROM profiles WHERE user_id=?",[u.id]);res.json({user:{...u,admin},profile:p||null,admin,role:admin?"ADMIN":"STUDENT"})});
